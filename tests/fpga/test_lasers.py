@@ -252,6 +252,67 @@ class LaserheadTest(BaseTest):
         self.assertEqual(sim.get(dut.process_lines), 0)
         self.assertEqual(sim.get(dut.lh_rec.en), 0)
 
+    async def _send_pd_pulse(self, sim, dut, target_tick: int) -> None:
+        """Drive photodiode low at ``target_tick`` until debounce triggers in WAIT_STABLE."""
+        await self.wait_until_state("WAIT_STABLE")
+        while sim.get(dut.tickcounter) < target_tick - 3:
+            await sim.tick()
+        sim.set(dut.pd_db.raw, 0)
+        for _ in range(max(2, self.laz_tim["photodiode_trigger_ticks"] + 2)):
+            await sim.tick()
+        sim.set(dut.pd_db.raw, 1)
+        for _ in range(max(2, self.laz_tim["photodiode_rearm_ticks"] + 1)):
+            await sim.tick()
+
+    @async_test_case
+    async def test_locked_slightly_late_pulse_preserves_facetcnt(self, sim):
+        """Once locked, an out-of-window pulse < 1.5*facet_ticks keeps facetcnt aligned."""
+        dut = self.dut
+        facet_ticks = self.laz_tim["facet_ticks"]
+        jitter = self.laz_tim["jitter_sync_ticks"]
+        facets = self.laz_tim["facets"]
+
+        sim.set(dut.synchronize, 1)
+        await self.wait_until_state("WAIT_STABLE")
+
+        # Establish initial lock on two nominal pulses
+        await self._send_pd_pulse(sim, dut, facet_ticks)
+        await self._send_pd_pulse(sim, dut, facet_ticks)
+        self.assertTrue(sim.get(dut.synchronized))
+        self.assertEqual(sim.get(dut.error), 0)
+        locked_facet = sim.get(dut.facetcnt)
+
+        # Pulse just outside within window (> facet_ticks + jitter) but < 1.5 * facet_ticks
+        await self._send_pd_pulse(sim, dut, facet_ticks + jitter + 4)
+        self.assertEqual(sim.get(dut.error), 0)
+        self.assertFalse(sim.get(dut.synchronized))
+        self.assertEqual(sim.get(dut.facetcnt), (locked_facet + 1) % facets)
+
+        # Next nominal pulse re-locks without losing facet alignment
+        await self._send_pd_pulse(sim, dut, facet_ticks)
+        self.assertTrue(sim.get(dut.synchronized))
+        self.assertEqual(sim.get(dut.error), 0)
+        self.assertEqual(sim.get(dut.facetcnt), (locked_facet + 2) % facets)
+
+    @async_test_case
+    async def test_locked_missed_pulse_raises_error_instead_of_slip(self, sim):
+        """If >= 1.5*facet_ticks elapse after lock, error latches instead of silent slip."""
+        dut = self.dut
+        facet_ticks = self.laz_tim["facet_ticks"]
+        missed_tick = round(1.5 * facet_ticks) + 4
+
+        sim.set(dut.synchronize, 1)
+        await self.wait_until_state("WAIT_STABLE")
+
+        await self._send_pd_pulse(sim, dut, facet_ticks)
+        await self._send_pd_pulse(sim, dut, facet_ticks)
+        self.assertTrue(sim.get(dut.synchronized))
+
+        await self._send_pd_pulse(sim, dut, missed_tick)
+        await self.wait_until_state("STOP")
+        self.assertTrue(sim.get(dut.error))
+        self.assertFalse(sim.get(dut.synchronized))
+
 
 class SinglelineTest(BaseTest):
     "Test laserhead while triggering photodiode and single line."

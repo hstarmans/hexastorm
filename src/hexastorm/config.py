@@ -203,7 +203,7 @@ class PlatformConfig:
             self.laser_timing = {
                 "rpm": 1000,
                 "facet_ticks": 20,
-                "scanline_ticks": 12,
+                "scanline_ticks": 9,
             }
         else:
             self.laser_timing = {
@@ -621,9 +621,9 @@ class PlatformConfig:
             pd_debounce_us = self.laser_timing.get("pd_debounce_us", 20.0)
             pd_trigger_ticks = max(1, round(pd_debounce_us * 1e-6 * crystal_hz))
             pd_rearm_ticks = pd_trigger_ticks
-            # jitter allowed for synchronization 1% is larger than
-            # jitter allowed for exposure 0.2%
-            jitter_sync_ticks = round(0.01 * facet_ticks)
+            # Allow 3% sync window to accommodate prism facet spread;
+            # exposure jitter remains constrained separately by jitter_exp_perc (0.2%).
+            jitter_sync_ticks = round(0.03 * facet_ticks)
 
         jitter_exp_perc = 0.2
         spinup_ticks = round(spinup_time * crystal_hz)

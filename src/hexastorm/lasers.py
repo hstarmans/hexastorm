@@ -163,6 +163,11 @@ class Laserhead(Elaboratable):
         tickcounter = Signal(range(tickcounter_max + 1))
 
         fast_timeout_en = Signal()
+        ever_synced = Signal()
+        next_facetcnt = Signal.like(facetcnt)
+        m.d.comb += next_facetcnt.eq(
+            Mux(facetcnt == laz_tim["facets"] - 1, 0, facetcnt + 1)
+        )
 
         read_data = self.read_data
         words_left = Signal(16)
@@ -196,12 +201,14 @@ class Laserhead(Elaboratable):
                     lasers.eq(0),
                     linecnt.eq(0),
                     fast_timeout_en.eq(0),
+                    ever_synced.eq(0),
                 ]
                 m.next = "STOP"
 
             with m.State("STOP"):
                 m.d.sync += [
                     fast_timeout_en.eq(0),
+                    ever_synced.eq(0),
                     tickcounter.eq(0),
                     facetcnt.eq(0),
                     linecnt.eq(0),
@@ -285,18 +292,15 @@ class Laserhead(Elaboratable):
                     # Check if synchronization timing is within expected range
                     min_ticks = laz_tim["facet_ticks"] - laz_tim["jitter_sync_ticks"]
                     max_ticks = laz_tim["facet_ticks"] + laz_tim["jitter_sync_ticks"]
+                    max_single_facet_ticks = round(1.5 * laz_tim["facet_ticks"])
                     within = (tickcounter >= min_ticks) & (tickcounter <= max_ticks)
                     with m.If(within):
                         m.d.sync += [
                             self.synchronized.eq(1),
+                            ever_synced.eq(1),
                             self.facet_period_ticks.eq(Cat(facetcnt, tickcounter)),
+                            facetcnt.eq(next_facetcnt),
                         ]
-
-                        # Increment or reset facet counter
-                        with m.If(facetcnt == laz_tim["facets"] - 1):
-                            m.d.sync += facetcnt.eq(0)
-                        with m.Else():
-                            m.d.sync += facetcnt.eq(facetcnt + 1)
 
                         # Exit early if only a single facet should be scanned
                         with m.If(self.singlefacet & (facetcnt > 0)):
@@ -313,7 +317,22 @@ class Laserhead(Elaboratable):
                             m.next = "READ_INSTRUCTION"
                         with m.Else():
                             m.next = "WAIT_END"
-                    # Not synchronized — too early
+                    with m.Elif(ever_synced):
+                        with m.If(tickcounter < max_single_facet_ticks):
+                            m.d.sync += [
+                                self.synchronized.eq(0),
+                                self.facet_period_ticks.eq(Cat(facetcnt, tickcounter)),
+                                facetcnt.eq(next_facetcnt),
+                            ]
+                            m.next = "WAIT_END"
+                        with m.Else():
+                            m.d.sync += [
+                                self.synchronized.eq(0),
+                                self.error.eq(1),
+                                self.process_lines.eq(0),
+                            ]
+                            m.next = "STOP"
+                    # Initial lock acquisition: phase still unknown
                     with m.Else():
                         m.d.sync += [
                             self.synchronized.eq(0),
@@ -506,16 +525,27 @@ class Laserhead(Elaboratable):
                     - laz_tim["photodiode_trigger_ticks"]
                     - 2
                 )
-                with m.If(tickcounter >= exposure_end):
-                    m.d.sync += lasers.eq(0b10)
-                    m.next = "WAIT_STABLE"
-                with m.Else():
-                    m.d.sync += lasers.eq(0b00)
-
                 # If user disables synchronization, stop immediately
                 with m.If(~self.synchronize):
                     m.d.sync += self.process_lines.eq(0)
                     m.next = "STOP"
+                # Early photodiode pulse during WAIT_END: reset tickcounter and keep facetcnt aligned
+                with m.Elif(pd_db.valid_pulse):
+                    m.d.sync += [
+                        tickcounter.eq(0),
+                        lasers.eq(0),
+                        self.synchronized.eq(0),
+                    ]
+                    with m.If(ever_synced):
+                        m.d.sync += [
+                            self.facet_period_ticks.eq(Cat(facetcnt, tickcounter)),
+                            facetcnt.eq(next_facetcnt),
+                        ]
+                with m.Elif(tickcounter >= exposure_end):
+                    m.d.sync += lasers.eq(0b10)
+                    m.next = "WAIT_STABLE"
+                with m.Else():
+                    m.d.sync += lasers.eq(0b00)
 
         if self.plf_cfg.test:
             self.stephalfperiod = stephalfperiod
