@@ -1,4 +1,5 @@
 from .coordinates import (
+    CameraFrame,
     CoordinateTransform,
     LaserheadMount,
     MachineFrame,
@@ -10,6 +11,7 @@ from .raster import RasterExposure
 from .vector import PrismCurve, VectorExposure, VectorShape
 
 __all__ = [
+    "CameraFrame",
     "CoordinateTransform",
     "ExposureEngine",
     "LaserheadMount",

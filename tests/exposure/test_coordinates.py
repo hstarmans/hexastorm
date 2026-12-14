@@ -4,6 +4,7 @@ from PIL import Image, ImageDraw
 
 from hexastorm.config import PlatformConfig
 from hexastorm.exposure import (
+    CameraFrame,
     CoordinateTransform,
     ExposureEngine,
     LaserheadMount,
@@ -298,3 +299,32 @@ def test_plotter_views_and_aspect_ratio(tmp_path):
 
     with pytest.raises(ValueError, match="Unsupported plot view"):
         plot_pattern(ptrn, cfg=eng.cfg, view="invalid_frame")
+
+
+@pytest.mark.parametrize("angle_deg", [0.0, 1.5, -89.0, 135.0])
+@pytest.mark.parametrize("orth_sign", [1, -1])
+def test_camera_frame_roundtrip_and_from_axes(angle_deg, orth_sign):
+    """Verify CameraFrame forward/inverse transforms and handedness detection."""
+    rad = np.radians(angle_deg)
+    c, s = float(np.cos(rad)), float(np.sin(rad))
+    e_u = (100.0 * c, 100.0 * s)
+    e_v = (-50.0 * orth_sign * s, 50.0 * orth_sign * c)
+
+    frame = CameraFrame.from_axes(
+        e_u,
+        e_v,
+        pixel_size_um=4.4,
+        origin_px=(400.0, 300.0),
+        origin_uv_mm=(2.5, 0.5),
+    )
+    assert frame.orth_sign == orth_sign
+    assert np.isclose(frame.rotation_deg, angle_deg, atol=1e-9)
+
+    du, dv = frame.camera_delta_px_to_laserhead_um(e_v[0], e_v[1])
+    assert np.isclose(du, 0.0, atol=1e-7)
+    assert np.isclose(dv, 50.0 * 4.4, atol=1e-7)
+
+    pts_px = np.array([[400.0, 300.0], [512.3, 188.7], [210.0, 415.5]], dtype=np.float64)
+    pts_uv = frame.camera_px_to_laserhead_mm(pts_px)
+    assert np.allclose(pts_uv[0], [2.5, 0.5], atol=1e-9)
+    assert np.allclose(frame.laserhead_mm_to_camera_px(pts_uv), pts_px, atol=1e-9)

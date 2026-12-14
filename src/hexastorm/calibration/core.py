@@ -382,6 +382,37 @@ def compute_angle_ulab(dots) -> float:
     return math.degrees(math.atan(slope))
 
 
+def resolve_camera_frame_from_vectors(
+    e_u_px: tuple[float, float],
+    e_v_px: tuple[float, float],
+    step_mm: float,
+) -> dict:
+    """Compute camera coordinate frame orientation and handedness from ``+u`` and ``+v`` vectors.
+
+    MicroPython-safe helper used after probing a small stage move along ``orth2lsrline``.
+    """
+    ux, uy = float(e_u_px[0]), float(e_u_px[1])
+    vx, vy = float(e_v_px[0]), float(e_v_px[1])
+    u_norm = _hypot(ux, uy)
+    v_norm = _hypot(vx, vy)
+    if u_norm < 1e-6 or v_norm < 1e-6 or abs(float(step_mm)) < 1e-9:
+        raise ValueError("Camera axis probe vectors and step_mm must be non-zero")
+
+    rotation_deg = math.degrees(math.atan2(uy, ux))
+    cross = ux * vy - uy * vx
+    orth_sign = 1 if cross >= 0.0 else -1
+    dot_cos = max(-1.0, min(1.0, (ux * vx + uy * vy) / (u_norm * v_norm)))
+    orthogonality_deg = math.degrees(math.acos(dot_cos))
+    measured_scale_um_px = (abs(float(step_mm)) * 1000.0) / v_norm
+    return {
+        "rotation_deg": round(rotation_deg, 4),
+        "orth_sign": int(orth_sign),
+        "measured_scale_um_px": round(measured_scale_um_px, 3),
+        "orthogonality_deg": round(orthogonality_deg, 2),
+        "calibrated": True,
+    }
+
+
 def rotate_dots_ulab(dots, angle_deg: float):
     """Rotate 2D dot coordinates (N, 2) by -angle_deg around the origin."""
     if len(dots.shape) != 2 or dots.shape[0] == 0:
@@ -402,19 +433,22 @@ def calculate_facet_shifts_ulab(
     rect_dots_list,
     pixelsize: float = 4.4,
     max_shift_um: float = 250.0,
+    orth_sign: int = 1,
 ):
     """Calculate per-facet shifts (target - virtual_reference) using spatial-median reference.
 
     Sign convention matches ``hexastorm.calibration.analyzer.calculate_facet_shifts``:
     a positive shift means that facet's spot lands at a larger coordinate than the
     virtual reference facet, and feeding that offset into ``get_optical_params`` /
-    slicers compensates it cleanly.
+    slicers compensates it cleanly. ``orth_sign`` (``+1`` or ``-1``) accounts for
+    camera sensor handedness/mirroring along the orthogonal stage step axis.
     """
     num_facets = len(rect_dots_list)
     if num_facets == 0 or any(d.shape[0] < 2 for d in rect_dots_list):
         raise ValueError("Not enough valid dots across facets to calculate shifts.")
 
     px_um = abs(float(pixelsize))
+    o_sign = -1.0 if int(orth_sign) < 0 else 1.0
     max_shift_px = float(max_shift_um) / px_um
 
     # Convert to Python (x, y) tuples for compact ulab/CPython dot matching
@@ -463,7 +497,7 @@ def calculate_facet_shifts_ulab(
             for k in range(n_matched)
         ]
         dy_um = [
-            (matched_by_facet[f_idx][k][1] - virtual_ref[k][1]) * px_um
+            (matched_by_facet[f_idx][k][1] - virtual_ref[k][1]) * px_um * o_sign
             for k in range(n_matched)
         ]
         mean_dx = sum(dx_um) / n_matched
@@ -489,6 +523,7 @@ def summarize_facet_dots_ulab(
     compute_rotation: bool = True,
     rotation_angle_deg: float | None = None,
     max_shift_um: float = 250.0,
+    orth_sign: int = 1,
 ) -> dict:
     """Rectify detected per-facet dot arrays and compute facet Shift/Error summary."""
     ind_angles = [compute_angle_ulab(d) for d in raw_dots] if compute_rotation else []
@@ -502,8 +537,12 @@ def summarize_facet_dots_ulab(
         global_angle = 0.0
         rect_dots = raw_dots
 
+    norm_orth_sign = -1 if int(orth_sign) < 0 else 1
     shift_data, _ref = calculate_facet_shifts_ulab(
-        rect_dots, pixelsize=pixelsize, max_shift_um=max_shift_um
+        rect_dots,
+        pixelsize=pixelsize,
+        max_shift_um=max_shift_um,
+        orth_sign=norm_orth_sign,
     )
 
     results = {}
@@ -519,6 +558,7 @@ def summarize_facet_dots_ulab(
                 float(ind_angles[idx]) if compute_rotation else global_angle, 4
             ),
             "global_angle_deg": round(global_angle, 4),
+            "orth_sign": norm_orth_sign,
             "mean_spot_size_um": spot_metrics[idx]["mean_spot_size_um"],
             "mean_eccentricity": spot_metrics[idx]["mean_eccentricity"],
             "num_dots": spot_metrics[idx]["num_dots"],
@@ -538,6 +578,7 @@ def analyze_facets_ulab(
     min_diameter_um: float = 10.0,
     max_diameter_um: float = 250.0,
     max_shift_um: float = 250.0,
+    orth_sign: int = 1,
 ):
     """Analyze facet frames in RAM using unified global median rotation & virtual reference."""
     raw_dots = []
@@ -565,6 +606,7 @@ def analyze_facets_ulab(
         compute_rotation=compute_rotation,
         rotation_angle_deg=rotation_angle_deg,
         max_shift_um=max_shift_um,
+        orth_sign=orth_sign,
     )
 
 
@@ -725,14 +767,16 @@ class VirtualStackerUlab:
         steps_mm: float = 100.0,
         rotation_angle_deg: float = 0.0,
         frame_shape: tuple[int, int] | None = None,
+        orth_sign: int = 1,
     ):
         self.expected_total_steps = max(1, int(expected_total_steps))
+        self.orth_sign = -1 if int(orth_sign) < 0 else 1
         self.step_px = (
             (1.0 / float(steps_mm)) * 1000.0 / (float(px_size_um) * float(exposures))
         )
         angle_rad = math.radians(float(rotation_angle_deg))
-        self.step_dx = -math.sin(angle_rad) * self.step_px
-        self.step_dy = math.cos(angle_rad) * self.step_px
+        self.step_dx = -float(self.orth_sign) * math.sin(angle_rad) * self.step_px
+        self.step_dy = float(self.orth_sign) * math.cos(angle_rad) * self.step_px
         self.canvas = None
         self.offset_x = 0
         self.offset_y = 0

@@ -7,6 +7,7 @@ from hexastorm.calibration import (
     analyze_facets_ulab,
     make_dot_centers_mm,
     make_tick_dot_events,
+    resolve_camera_frame_from_vectors,
     slice_dot_grid_events,
 )
 from hexastorm.config import PlatformConfig
@@ -280,3 +281,145 @@ def test_white_noise_averaging():
     for f in range(4):
         assert abs(np.mean(scan_acc[f]) - (true_offsets[f][0] - ref_s)) <= 3.5
         assert abs(np.mean(orth_acc[f]) - (true_offsets[f][1] - ref_o)) <= 3.5
+
+
+def test_mirrored_camera_orth_sign_detection_and_2d_closed_loop():
+    """Verify mirrored camera (orth_sign=-1) resolves true physical Orth sign and rejects wrong sign."""
+    params = PlatformConfig(test=False).get_optical_params(
+        correction=False, exposures=1
+    )
+    true_offsets = {
+        0: (16.0, -14.0),
+        1: (-46.0, 40.0),
+        2: (24.0, -24.0),
+        3: (-10.0, 14.0),
+    }
+    scanhead = FakeScanhead(
+        params=params,
+        facet_offsets_um=true_offsets,
+        rotation_deg=-89.0,
+        pixel_size_um=4.4,
+        orth_sign=-1,
+    )
+    dark = scanhead.render_dark_frame()
+    curve = PrismCurveLite(params, invert_hw_scan_dir=True)
+    # 600 px SVGA height = 2.64 mm; [220, 340] keeps vertical scan inside FOV
+    centers = make_dot_centers_mm(2.2, 3.4, num_dots=6, margin_mm=0.2)
+    base_events = make_tick_dot_events(centers, dot_width_mm=0.02, curve=curve)
+
+    # Probe +u from two dots along scanline and +v from +0.20 mm stage move
+    from hexastorm.calibration import get_dots_ulab
+
+    d0, _ = get_dots_ulab(
+        scanhead.render_events(base_events, facet=0, v_stage_mm=0.0),
+        dark_frame=dark,
+        pixelsize=4.4,
+    )
+    dv, _ = get_dots_ulab(
+        scanhead.render_events(base_events, facet=0, v_stage_mm=0.20),
+        dark_frame=dark,
+        pixelsize=4.4,
+    )
+    e_u = (float(d0[-1, 0] - d0[0, 0]), float(d0[-1, 1] - d0[0, 1]))
+    e_v = (
+        float(np.mean(dv[:, 0]) - np.mean(d0[:, 0])),
+        float(np.mean(dv[:, 1]) - np.mean(d0[:, 1])),
+    )
+    # Note: dot order along d0 may be reversed for -89 deg; use low-u anchor for true +u
+    anchor_ev = make_tick_dot_events([centers[0]], dot_width_mm=0.02, curve=curve)
+    da, _ = get_dots_ulab(
+        scanhead.render_events(anchor_ev, facet=0, v_stage_mm=0.0),
+        dark_frame=dark,
+        pixelsize=4.4,
+    )
+    e_u = (
+        float(np.mean(d0[:, 0]) - da[0, 0]),
+        float(np.mean(d0[:, 1]) - da[0, 1]),
+    )
+    cam_frame = resolve_camera_frame_from_vectors(e_u, e_v, step_mm=0.20)
+    assert cam_frame["orth_sign"] == -1
+    assert abs(cam_frame["rotation_deg"] - (-89.0)) < 1.0
+    assert abs(cam_frame["measured_scale_um_px"] - 4.4) < 0.2
+    assert abs(cam_frame["orthogonality_deg"] - 90.0) < 1.5
+
+    frames_1d = [scanhead.render_events(base_events, facet=f) for f in range(4)]
+    cal_correct = analyze_facets_ulab(
+        frames_1d,
+        dark_frame=dark,
+        pixelsize=4.4,
+        compute_rotation=False,
+        rotation_angle_deg=cam_frame["rotation_deg"],
+        orth_sign=-1,
+    )
+    cal_wrong = analyze_facets_ulab(
+        frames_1d,
+        dark_frame=dark,
+        pixelsize=4.4,
+        compute_rotation=False,
+        rotation_angle_deg=cam_frame["rotation_deg"],
+        orth_sign=1,
+    )
+    ref_o = np.median([v[1] for v in true_offsets.values()])
+    for f in range(4):
+        exp_o = true_offsets[f][1] - ref_o
+        assert abs(cal_correct[str(f)]["Orth_shift_um"] - exp_o) < 3.0
+        assert abs(cal_wrong[str(f)]["Orth_shift_um"] - (-exp_o)) < 3.0
+
+    # Applying the wrong-sign correction against the true physical scanhead doubles the error!
+    def eval_2d_with_offsets(offsets_mm: dict[int, tuple[float, float]]) -> float:
+        plan = slice_dot_grid_events(
+            u_min_mm=2.2,
+            u_max_mm=3.4,
+            params=params,
+            num_dots_x=6,
+            num_dots_y=1,
+            dot_diameter_mm=0.08,
+            exposures=2,
+            steps_mm=100.0,
+            facet_offsets_mm=offsets_mm,
+        )
+        stackers = [
+            VirtualStackerUlab(
+                expected_total_steps=plan["total_rows"],
+                exposures=2,
+                px_size_um=4.4,
+                steps_mm=100.0,
+                rotation_angle_deg=cam_frame["rotation_deg"],
+                orth_sign=-1,
+            )
+            for _ in range(4)
+        ]
+        for row_idx, facet, events in plan["rows"]:
+            frame = scanhead.render_events(events, facet=facet, v_stage_mm=0.0)
+            stackers[facet].add_exposure(frame, num_steps=row_idx, dark_frame=dark)
+        res = analyze_facets_ulab(
+            [s.get_result() for s in stackers],
+            dark_frame=None,
+            pixelsize=4.4,
+            compute_rotation=False,
+            rotation_angle_deg=cam_frame["rotation_deg"],
+            max_diameter_um=320.0,
+            orth_sign=-1,
+        )
+        return max(abs(res[str(f)]["Orth_shift_um"]) for f in range(4))
+
+    err_good = eval_2d_with_offsets(
+        {
+            f: (
+                cal_correct[str(f)]["Scan_shift_um"] / 1000.0,
+                cal_correct[str(f)]["Orth_shift_um"] / 1000.0,
+            )
+            for f in range(4)
+        }
+    )
+    err_bad = eval_2d_with_offsets(
+        {
+            f: (
+                cal_wrong[str(f)]["Scan_shift_um"] / 1000.0,
+                cal_wrong[str(f)]["Orth_shift_um"] / 1000.0,
+            )
+            for f in range(4)
+        }
+    )
+    assert err_good < 8.0
+    assert err_bad > 60.0

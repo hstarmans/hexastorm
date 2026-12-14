@@ -36,6 +36,7 @@ class FakeScanhead:
         noise_std: float = 0.0,
         seed: int = 42,
         invert_hw_scan_dir: bool = True,
+        orth_sign: int = 1,
     ):
         if params is None:
             params = PlatformConfig(test=False).get_optical_params(
@@ -67,6 +68,7 @@ class FakeScanhead:
         self.dark_level = int(dark_level)
         self.peak_intensity = float(peak_intensity)
         self.noise_std = float(noise_std)
+        self.orth_sign = -1 if int(orth_sign) < 0 else 1
         self._rng = np.random.default_rng(seed)
 
     def _apply_noise_and_clip(self, canvas: np.ndarray) -> np.ndarray:
@@ -131,7 +133,7 @@ class FakeScanhead:
         half_y = math.ceil(abs(sin_t) * r_s + abs(cos_t) * r_o)
 
         v_phys_mm = float(v_stage_mm) + err_orth_mm
-        ry_rel = (v_phys_mm - self.v_center_mm) * inv_px_per_mm
+        ry_rel = float(self.orth_sign) * (v_phys_mm - self.v_center_mm) * inv_px_per_mm
         step_u_mm = max(0.002, 0.5 * (self.spot_sigma_scan_um / 1000.0))
         half_w_px = 0.5 * w
         half_h_px = 0.5 * h

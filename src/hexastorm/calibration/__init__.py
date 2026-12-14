@@ -25,6 +25,9 @@ from .core import (
     make_tick_dot_events as make_tick_dot_events,
 )
 from .core import (
+    resolve_camera_frame_from_vectors as resolve_camera_frame_from_vectors,
+)
+from .core import (
     rotate_dots_ulab as rotate_dots_ulab,
 )
 from .core import (
@@ -64,6 +67,7 @@ __all__ = [
     "get_dots_ulab",
     "make_dot_centers_mm",
     "make_tick_dot_events",
+    "resolve_camera_frame_from_vectors",
     "rotate_dots_ulab",
     "slice_dot_grid_events",
     "slice_dot_grid_vector_core",

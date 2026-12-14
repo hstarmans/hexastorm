@@ -384,3 +384,95 @@ class CoordinateTransform:
             or (oy + self.machine_height_mm) > (limit_y + 1e-9)
         ):
             raise ValueError("Object does not fit on platform")
+
+
+@dataclass(frozen=True)
+class CameraFrame:
+    """Explicit 2D coordinate transform between Camera sensor pixels and Laserhead ``(u, v)``.
+
+    Models a stationary inspection camera mounted to the machine frame looking at the
+    laser scanline. Maps sensor pixel displacements ``(dx_px, dy_px)`` into physical
+    Laserhead displacements ``(du_mm, dv_mm)`` while accounting for arbitrary in-plane
+    sensor rotation ``rotation_deg`` and optical/mounting handedness ``orth_sign``
+    (``+1`` for right-handed alignment with ``+v_step``, ``-1`` if mirrored).
+    """
+
+    rotation_deg: float = 0.0
+    orth_sign: int = 1
+    pixel_size_um: float = 4.4
+    origin_px: tuple[float, float] = (0.0, 0.0)
+    origin_uv_mm: tuple[float, float] = (0.0, 0.0)
+
+    def __post_init__(self) -> None:
+        if self.orth_sign not in (1, -1):
+            raise ValueError(
+                f"Unsupported orth_sign {self.orth_sign!r}; expected 1 or -1"
+            )
+        if self.pixel_size_um <= 0:
+            raise ValueError("pixel_size_um must be positive")
+        if len(self.origin_px) != 2 or len(self.origin_uv_mm) != 2:
+            raise ValueError("origin_px and origin_uv_mm must be 2-tuples")
+
+    def camera_delta_px_to_laserhead_um(
+        self, dx_px: float, dy_px: float
+    ) -> tuple[float, float]:
+        """Convert sensor pixel delta ``(dx_px, dy_px)`` to Laserhead ``(du_um, dv_um)``."""
+        c, s = _cos_sin_deg(self.rotation_deg)
+        du_um = (float(dx_px) * c + float(dy_px) * s) * float(self.pixel_size_um)
+        dv_um = (
+            float(self.orth_sign)
+            * (-float(dx_px) * s + float(dy_px) * c)
+            * float(self.pixel_size_um)
+        )
+        return du_um, dv_um
+
+    def _build_px_to_lh_matrix(self) -> np.ndarray:
+        c, s = _cos_sin_deg(self.rotation_deg)
+        scale_mm = float(self.pixel_size_um) / 1000.0
+        osign = float(self.orth_sign)
+        lin = np.array(
+            [
+                [c * scale_mm, s * scale_mm, 0.0],
+                [-osign * s * scale_mm, osign * c * scale_mm, 0.0],
+                [0.0, 0.0, 1.0],
+            ],
+            dtype=np.float64,
+        )
+        return (
+            _trans_mat(self.origin_uv_mm[0], self.origin_uv_mm[1])
+            @ lin
+            @ _trans_mat(-self.origin_px[0], -self.origin_px[1])
+        )
+
+    def camera_px_to_laserhead_mm(self, pts: np.ndarray) -> np.ndarray:
+        """Transform camera pixel coordinates ``(x_px, y_px)`` to Laserhead ``(u, v)`` [mm]."""
+        return _apply_affine(self._build_px_to_lh_matrix(), pts)
+
+    def laserhead_mm_to_camera_px(self, pts: np.ndarray) -> np.ndarray:
+        """Transform Laserhead ``(u, v)`` [mm] to camera pixel coordinates ``(x_px, y_px)``."""
+        return _apply_affine(_invert_affine(self._build_px_to_lh_matrix()), pts)
+
+    @classmethod
+    def from_axes(
+        cls,
+        e_u_px: tuple[float, float],
+        e_v_px: tuple[float, float],
+        pixel_size_um: float = 4.4,
+        origin_px: tuple[float, float] = (0.0, 0.0),
+        origin_uv_mm: tuple[float, float] = (0.0, 0.0),
+    ) -> "CameraFrame":
+        """Construct a :class:`CameraFrame` from measured ``+u_scan`` and ``+v_step`` pixel vectors."""
+        ux, uy = float(e_u_px[0]), float(e_u_px[1])
+        vx, vy = float(e_v_px[0]), float(e_v_px[1])
+        if math.hypot(ux, uy) < 1e-9 or math.hypot(vx, vy) < 1e-9:
+            raise ValueError("Axis vectors e_u_px and e_v_px must be non-zero")
+        rotation_deg = math.degrees(math.atan2(uy, ux))
+        cross = ux * vy - uy * vx
+        orth_sign = 1 if cross >= 0.0 else -1
+        return cls(
+            rotation_deg=rotation_deg,
+            orth_sign=orth_sign,
+            pixel_size_um=pixel_size_um,
+            origin_px=origin_px,
+            origin_uv_mm=origin_uv_mm,
+        )
