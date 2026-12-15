@@ -12,6 +12,7 @@ from matplotlib.patches import Rectangle
 
 from ...config import PlatformConfig
 from .. import ExposureEngine, LaserheadMount
+from ..esp32_client import Esp32WebClient, resolve_cli_calibration
 
 logger = logging.getLogger(__name__)
 
@@ -462,19 +463,47 @@ class LaserCalibrationGen:
         self.save_final(fig, "combined_grid_test.svg")
 
 
-def _cli(mode: str = "auto", correction: bool = False, exposures: int = 1):
+def _cli(
+    mode: str = "auto",
+    correction: bool | None = None,
+    calibration: str | None = None,
+    esp32: str | None = None,
+    password: str | None = None,
+    upload: bool = False,
+    exposures: int = 1,
+    plot: bool = True,
+):
+    """CLI entry point to generate the combined machine calibration pattern."""
     from ...log_setup import configure_logging
 
     configure_logging(logging.DEBUG)
+    effective_correction, client = resolve_cli_calibration(
+        correction=correction,
+        calibration=calibration,
+        esp32=esp32,
+        password=password,
+        upload=upload,
+    )
     generator = LaserCalibrationGen(
-        correction=correction, exposures=exposures, mode=mode
+        correction=effective_correction, exposures=exposures, mode=mode
     )
 
     # Generate all patterns
     generator.generate_combined_test()
-    pattern_data = generator.engine.readbin()
-    generator.engine.plot(pattern_data, filename="combined_test")
+    if plot:
+        pattern_data = generator.engine.readbin()
+        generator.engine.plot(pattern_data, filename="combined_test")
     logger.debug("All patterns generated successfully.")
+    if upload:
+        output_path = generator.engine._last_output_path
+        if output_path is None:
+            raise RuntimeError("No generated output file to upload")
+        if client is None:
+            client = Esp32WebClient(
+                str(esp32), password=None if password is None else str(password)
+            )
+        resp = client.upload_file(output_path)
+        logger.info(f"Uploaded {output_path.name} to ESP32: {resp}")
 
 
 def main():

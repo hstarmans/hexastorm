@@ -1,5 +1,6 @@
 import http.server
 import json
+import logging
 import re
 import threading
 import urllib.parse
@@ -7,13 +8,16 @@ from pathlib import Path
 
 import pytest
 
+from hexastorm.config import PlatformConfig
 from hexastorm.exposure.engine import ExposureEngine, _cli
 from hexastorm.exposure.esp32_client import (
     Esp32WebClient,
     extract_calibration_facets,
     load_calibration_file,
     normalize_esp32_url,
+    resolve_cli_calibration,
 )
+from hexastorm.exposure.patterns import machine
 
 _SAMPLE_SVG = """<svg xmlns="http://www.w3.org/2000/svg" width="5mm" height="4mm" viewBox="0 0 5 4">
   <rect x="1.0" y="1.0" width="2.0" height="2.0" fill="#000000" />
@@ -228,3 +232,82 @@ def test_exposure_engine_positiveresist_and_cli_esp32_workflow(tmp_path):
 
     with pytest.raises(ValueError, match="--upload requires --esp32"):
         _cli(input_file=str(svg_path), upload=True, plot=False)
+
+
+def test_pat_machine_cli_esp32_upload(tmp_path, monkeypatch):
+    """Verify pat_machine CLI supports --esp32, --correction, and --upload."""
+    out_dirs = {
+        name: tmp_path / name
+        for name in ("base", "calibration", "images", "patterns", "svgs", "debug")
+    }
+    for path in out_dirs.values():
+        path.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(PlatformConfig, "paths", property(lambda _self: out_dirs))
+
+    server, store = _start_mock_esp32(password="hex")
+    url = f"http://127.0.0.1:{server.server_address[1]}"
+    try:
+        machine._cli(exposures=1, esp32=url, upload=True, plot=False)
+        local_cor = out_dirs["patterns"] / "combined_grid_test_e1_cor.pat"
+        assert local_cor.is_file()
+        assert store["uploads"]["combined_grid_test_e1_cor.pat"] == local_cor.read_bytes()
+
+        machine._cli(
+            exposures=1, esp32=url, correction=False, upload=True, plot=False
+        )
+        local_nocor = out_dirs["patterns"] / "combined_grid_test_e1_nocor.pat"
+        assert local_nocor.is_file()
+        assert (
+            store["uploads"]["combined_grid_test_e1_nocor.pat"]
+            == local_nocor.read_bytes()
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    with pytest.raises(ValueError, match="--upload requires --esp32"):
+        machine._cli(exposures=1, upload=True, plot=False)
+
+
+def test_resolve_cli_calibration_logs_info(tmp_path, caplog):
+    """Verify resolve_cli_calibration emits clear INFO logs for each calibration source."""
+    server, _store = _start_mock_esp32(password="hex")
+    url = f"http://127.0.0.1:{server.server_address[1]}"
+    cal_file = tmp_path / "cal.json"
+    cal_file.write_text(
+        json.dumps(
+            {
+                "calibration": {
+                    "facets": {
+                        "0": {"scan": -0.04, "orth": -0.0255},
+                        "1": {"scan": 0.012, "orth": 0.003},
+                    }
+                }
+            }
+        )
+    )
+
+    try:
+        with caplog.at_level(logging.INFO, logger="hexastorm.exposure.esp32_client"):
+            caplog.clear()
+            resolve_cli_calibration(esp32=url)
+            assert any(
+                f"Obtained live calibration from {url}:" in msg
+                and "F1(S=+5.0um, O=-2.0um)" in msg
+                for msg in caplog.messages
+            )
+
+            caplog.clear()
+            resolve_cli_calibration(calibration=str(cal_file))
+            assert any(
+                f"Loaded calibration from {cal_file}:" in msg
+                and "F1(S=-40.0um, O=-25.5um), F2(S=+12.0um, O=+3.0um)" in msg
+                for msg in caplog.messages
+            )
+
+            caplog.clear()
+            resolve_cli_calibration(correction=False)
+            assert "Optical correction disabled" in caplog.messages
+    finally:
+        server.shutdown()
+        server.server_close()

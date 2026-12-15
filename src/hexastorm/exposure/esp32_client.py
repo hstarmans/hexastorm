@@ -1,6 +1,7 @@
 import getpass
 import http.cookiejar
 import json
+import logging
 import os
 import sys
 import urllib.error
@@ -8,6 +9,8 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 
 def normalize_esp32_url(url: str) -> str:
@@ -184,3 +187,60 @@ class Esp32WebClient:
             raise RuntimeError(
                 f"Upload to {self.base_url}/upload failed (HTTP {exc.code}): {detail}"
             ) from exc
+
+
+def format_calibration_summary(facets: dict[str, dict[str, float]]) -> str:
+    """Format facet scan/orth offsets (in mm) as a concise 1-based micrometer summary."""
+    def _sort_key(item: tuple[str, dict[str, float]]) -> tuple[int, int | str]:
+        k = item[0]
+        return (0, int(k)) if k.isdigit() else (1, k)
+
+    parts = []
+    for facet_key, entry in sorted(facets.items(), key=_sort_key):
+        label = f"F{int(facet_key) + 1}" if facet_key.isdigit() else f"F{facet_key}"
+        scan_um = entry["scan"] * 1000.0
+        orth_um = entry["orth"] * 1000.0
+        parts.append(f"{label}(S={scan_um:+.1f}um, O={orth_um:+.1f}um)")
+    return ", ".join(parts)
+
+
+def resolve_cli_calibration(
+    correction: bool | None = None,
+    calibration: str | None = None,
+    esp32: str | None = None,
+    password: str | None = None,
+    upload: bool = False,
+) -> tuple[bool | dict[str, dict[str, float]], Esp32WebClient | None]:
+    """Validate CLI calibration/upload flags and fetch calibration offsets if needed."""
+    if upload and not esp32:
+        raise ValueError("--upload requires --esp32=<url>")
+    if calibration is not None and correction is False:
+        raise ValueError("Cannot combine --calibration with --correction=False")
+
+    client: Esp32WebClient | None = None
+    effective_correction: bool | dict[str, dict[str, float]]
+    if calibration is not None:
+        effective_correction = load_calibration_file(calibration)
+        logger.info(
+            "Loaded calibration from %s: %s",
+            calibration,
+            format_calibration_summary(effective_correction),
+        )
+    elif esp32 is not None and correction is not False:
+        client = Esp32WebClient(
+            str(esp32), password=None if password is None else str(password)
+        )
+        effective_correction = client.fetch_calibration()
+        logger.info(
+            "Obtained live calibration from %s: %s",
+            client.base_url,
+            format_calibration_summary(effective_correction),
+        )
+    else:
+        effective_correction = bool(correction)
+        if effective_correction:
+            logger.info("Using local default calibration")
+        else:
+            logger.info("Optical correction disabled")
+
+    return effective_correction, client

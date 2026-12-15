@@ -14,7 +14,7 @@ from .coordinates import (
     MachineFrame,
     SubstratePlacement,
 )
-from .esp32_client import Esp32WebClient, load_calibration_file
+from .esp32_client import Esp32WebClient, resolve_cli_calibration
 from .raster import RasterExposure
 from .vector import VectorExposure
 
@@ -302,22 +302,13 @@ def _cli(
 
     configure_logging(logging.DEBUG)
 
-    if upload and not esp32:
-        raise ValueError("--upload requires --esp32=<url>")
-    if calibration is not None and correction is False:
-        raise ValueError("Cannot combine --calibration with --correction=False")
-
-    client: Esp32WebClient | None = None
-    effective_correction: bool | dict
-    if calibration is not None:
-        effective_correction = load_calibration_file(calibration)
-    elif esp32 is not None and correction is not False:
-        client = Esp32WebClient(
-            str(esp32), password=None if password is None else str(password)
-        )
-        effective_correction = client.fetch_calibration()
-    else:
-        effective_correction = bool(correction)
+    effective_correction, client = resolve_cli_calibration(
+        correction=correction,
+        calibration=calibration,
+        esp32=esp32,
+        password=password,
+        upload=upload,
+    )
 
     engine = ExposureEngine(
         correction=effective_correction,
