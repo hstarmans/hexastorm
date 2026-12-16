@@ -1,3 +1,4 @@
+import io as _io
 import logging
 from typing import Any
 
@@ -105,6 +106,7 @@ def plot_pattern(
     view: str = "laserhead",
     machine: MachineFrame | None = None,
     coord: CoordinateTransform | None = None,
+    save: bool = True,
 ) -> np.ndarray:
     """Visualize an event-driven ``.pat``/``.bin`` pattern dictionary onto an RGB PNG canvas."""
     if view not in VALID_VIEWS:
@@ -202,14 +204,46 @@ def plot_pattern(
     if is_grayscale:
         rgb_canvas[:] = canvas_dilated[:, :, None]
     elif color_lanes:
-        rgb_canvas[canvas_dilated == val_even] = (255, 200, 100)
+        rgb_canvas[canvas_dilated == val_even] = (100, 200, 255)
         rgb_canvas[canvas_dilated == val_odd] = (255, 255, 255)
     else:
         rgb_canvas[canvas_dilated > 0] = (255, 255, 255)
 
-    debug_folder = cfg.paths["debug"]
-    debug_folder.mkdir(parents=True, exist_ok=True)
-    save_path = debug_folder / f"{filename}.png"
-    Image.fromarray(rgb_canvas, mode="RGB").save(save_path)
-    logger.info(f"Plot saved to {save_path}")
+    if save:
+        debug_folder = cfg.paths["debug"]
+        debug_folder.mkdir(parents=True, exist_ok=True)
+        save_path = debug_folder / f"{filename}.png"
+        Image.fromarray(rgb_canvas, mode="RGB").save(save_path)
+        logger.info(f"Plot saved to {save_path}")
     return rgb_canvas
+
+
+def render_preview_png_bytes(
+    ptrn_data: dict,
+    cfg: PlatformConfig | None = None,
+    correction: bool | dict = False,
+    exposures: int = 1,
+    color_lanes: bool = True,
+    view: str = "substrate",
+    machine: MachineFrame | None = None,
+    coord: CoordinateTransform | None = None,
+    max_dim: int = 480,
+) -> bytes:
+    """Render an in-memory downscaled RGB PNG preview suitable for ``HXP2`` embedding."""
+    rgb = plot_pattern(
+        ptrn_data,
+        cfg=cfg,
+        correction=correction,
+        exposures=exposures,
+        color_lanes=color_lanes,
+        view=view,
+        machine=machine,
+        coord=coord,
+        save=False,
+    )
+    im = Image.fromarray(rgb, mode="RGB")
+    if max(im.size) > max_dim:
+        im.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
+    buf = _io.BytesIO()
+    im.save(buf, format="PNG", optimize=True)
+    return buf.getvalue()

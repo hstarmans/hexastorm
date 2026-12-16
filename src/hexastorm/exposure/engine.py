@@ -1,11 +1,16 @@
 import logging
 import math
+from datetime import UTC, datetime
 from pathlib import Path
 
 import fire
 import numpy as np
 
-from hexastorm.config import PlatformConfig, displacement_at_frac
+from hexastorm.config import (
+    DEFAULT_LANE_CALIBRATION,
+    PlatformConfig,
+    displacement_at_frac,
+)
 
 from . import io, plotter
 from .coordinates import (
@@ -162,6 +167,7 @@ class ExposureEngine:
         output_path: str | Path | None = None,
         camera: bool = False,
         mode: str | None = None,
+        embed_preview: bool = True,
         **kwargs,
     ) -> float:
         """Compile *input_path* to an event-driven ``.pat``/``.bin`` file and return duration in minutes."""
@@ -176,6 +182,59 @@ class ExposureEngine:
         for key in ("lanes", "facetsinlane", "samplexsize", "sampleysize"):
             if key in backend.params:
                 self.params[key] = backend.params[key]
+
+        if (
+            embed_preview
+            and not camera
+            and self._last_output_path is not None
+            and self._last_output_path.suffix.lower() == ".pat"
+        ):
+            n_facets = int(self.params["facets"])
+            facets_dict = {
+                str(i): {
+                    "scan": float(self.params[f"f{i}_scan"]),
+                    "orth": float(self.params[f"f{i}_orth"]),
+                }
+                for i in range(n_facets)
+            }
+            has_facet_cal = any(
+                abs(v["scan"]) > 1e-9 or abs(v["orth"]) > 1e-9
+                for v in facets_dict.values()
+            )
+            lanes_cal = {
+                key: float(self.params[key]) for key in DEFAULT_LANE_CALIBRATION
+            }
+            has_lane_cal = any(
+                abs(lanes_cal[k] - v) > 1e-9
+                for k, v in DEFAULT_LANE_CALIBRATION.items()
+            )
+            metadata = {
+                "version": 2,
+                "source": Path(input_path).name,
+                "created_at": datetime.now(UTC).isoformat(),
+                "width_mm": round(float(self.params.get("samplexsize", 0.0)), 3),
+                "height_mm": round(float(self.params.get("sampleysize", 0.0)), 3),
+                "lanes": int(round(float(self.params.get("lanes", 0)))),
+                "lanewidth_mm": round(float(self.params.get("lanewidth", 0.0)), 4),
+                "exposures": int(self.exposures),
+                "positiveresist": bool(self.positiveresist),
+                "grayscale": bool(self.grayscale),
+                "facet_correction": has_facet_cal,
+                "lane_correction": has_lane_cal,
+                "facets": facets_dict if has_facet_cal else {},
+                "lanes_cal": lanes_cal,
+            }
+            preview_png = plotter.render_preview_png_bytes(
+                self.readbin(),
+                cfg=self.cfg,
+                correction=self.correction,
+                exposures=self.exposures,
+                color_lanes=True,
+                view="substrate",
+                machine=self.machine,
+                coord=self._last_coord,
+            )
+            io.embed_pat_envelope(self._last_output_path, metadata, preview_png)
         return duration
 
     def img_to_bin(
@@ -285,6 +344,8 @@ def _cli(
     output_file: str | None = None,
     mode: str = "auto",
     correction: bool | None = None,
+    facet_correction: bool | None = None,
+    lane_correction: bool | None = None,
     calibration: str | None = None,
     esp32: str | None = None,
     password: str | None = None,
@@ -308,6 +369,8 @@ def _cli(
         esp32=esp32,
         password=password,
         upload=upload,
+        facet_correction=facet_correction,
+        lane_correction=lane_correction,
     )
 
     engine = ExposureEngine(

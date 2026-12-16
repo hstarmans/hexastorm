@@ -94,14 +94,30 @@ if sys.implementation.name != "micropython":
         from .analyzer import (
             update_statistical_history as update_statistical_history,
         )
+        from .lane import (
+            analyze_lane_scan as analyze_lane_scan,
+        )
+        from .lane import (
+            detect_circles as detect_circles,
+        )
+        from .lane import (
+            fit_lane_calibration as fit_lane_calibration,
+        )
+        from .lane import (
+            index_circle_grid as index_circle_grid,
+        )
         from .stack import LaserStackSimulator as LaserStackSimulator
 
         __all__.extend(
             [
                 "LaserStackSimulator",
+                "analyze_lane_scan",
                 "append_history_record",
                 "calibration",
+                "detect_circles",
+                "fit_lane_calibration",
                 "get_dots",
+                "index_circle_grid",
                 "update_statistical_history",
             ]
         )

@@ -1148,6 +1148,9 @@ class VectorExposure:
 
         curve = self.curve
         lanewidth = curve.lanewidth
+        seam_offset_mm = float(params.get("seam_offset_mm", 0.0))
+        bidir_v_offset_mm = float(params.get("bidir_v_offset_mm", 0.0))
+        header_lanewidth = lanewidth + seam_offset_mm
         facets = int(params["facets"])
         stagespeed = float(params["stagespeed"])
         rot_freq = float(params["rotationfrequency"])
@@ -1156,7 +1159,7 @@ class VectorExposure:
 
         lanes = math.ceil(u_size_mm / lanewidth)
         facets_inlane = math.ceil(rot_freq * facets * (v_size_mm / stagespeed))
-        params["lanewidth"] = float(lanewidth)
+        params["lanewidth"] = float(header_lanewidth)
         params["lanes"] = float(lanes)
         params["facetsinlane"] = float(facets_inlane)
 
@@ -1183,7 +1186,7 @@ class VectorExposure:
         logger.info(f"Writing vector event-driven binary file to {out_path}...")
         with io.EventStreamWriter(
             filepath=out_path,
-            lanewidth=lanewidth,
+            lanewidth=header_lanewidth,
             facets_in_lane=facets_inlane,
             lanes=lanes,
             steps_per_line=stepsperline,
@@ -1265,6 +1268,11 @@ class VectorExposure:
                 spi_write_cmd = int(Spi.Commands.write)
 
                 for lane_idx in range(lanes):
+                    dy_lane = (
+                        dy_facet_arr
+                        if (lane_idx % 2 == 0 or bidir_v_offset_mm == 0.0)
+                        else (dy_facet_arr + bidir_v_offset_mm)
+                    )
                     raw_spi, lane_active = _vector_core.slice_lane_spi(
                         u0_arr,
                         v0_arr,
@@ -1281,7 +1289,7 @@ class VectorExposure:
                         u_samples,
                         tick_samples,
                         dx_facet_arr,
-                        dy_facet_arr,
+                        dy_lane,
                         1 if curve.invert_hw_scan_dir else 0,
                         int(curve.total_ticks),
                         int(lane_idx),
@@ -1316,6 +1324,7 @@ class VectorExposure:
                     is_forward = lane_idx % 2 == 0
                     dir_sign = 1.0 if is_forward else -1.0
                     lane_u_offset = lane_idx * lanewidth
+                    lane_v_offset = 0.0 if is_forward else bidir_v_offset_mm
                     min_u_s = (
                         curve.raw_u_last + curve.xstart_val + min_dx + lane_u_offset
                     )
@@ -1367,11 +1376,16 @@ class VectorExposure:
                         v_start = (
                             v_prism_start
                             + dy_facet
+                            + lane_v_offset
                             + dir_sign * v_stage_start
                             + ystart_mm
                         )
                         v_end = (
-                            v_prism_end + dy_facet + dir_sign * v_stage_end + ystart_mm
+                            v_prism_end
+                            + dy_facet
+                            + lane_v_offset
+                            + dir_sign * v_stage_end
+                            + ystart_mm
                         )
                         slope = (
                             (v_end - v_start) / slope_den

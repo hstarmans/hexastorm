@@ -10,6 +10,8 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+from ..config import DEFAULT_LANE_CALIBRATION, PlatformConfig
+
 logger = logging.getLogger(__name__)
 
 
@@ -59,6 +61,39 @@ def extract_calibration_facets(data: Any) -> dict[str, dict[str, float]]:
             "orth": float(entry["orth"]),
         }
     return facets
+
+
+def extract_lane_calibration(data: Any) -> dict[str, float] | None:
+    """Extract normalized lane calibration dict if present in a JSON payload."""
+    payload = data
+    if isinstance(payload, list):
+        if not payload:
+            return None
+        payload = payload[-1]
+    if not isinstance(payload, dict):
+        return None
+
+    if isinstance(payload.get("calibration"), dict):
+        payload = payload["calibration"]
+    if isinstance(payload.get("lanes"), dict):
+        lane_src = payload["lanes"]
+    elif any(k in payload for k in DEFAULT_LANE_CALIBRATION):
+        lane_src = payload
+    else:
+        return None
+
+    if not isinstance(lane_src, dict):
+        return None
+    found = {
+        key: float(lane_src[key])
+        for key in DEFAULT_LANE_CALIBRATION
+        if key in lane_src
+    }
+    if not found:
+        return None
+    merged = dict(DEFAULT_LANE_CALIBRATION)
+    merged.update(found)
+    return merged
 
 
 def load_calibration_file(path: str | Path) -> dict[str, dict[str, float]]:
@@ -156,6 +191,58 @@ class Esp32WebClient:
         )
         return extract_calibration_facets(settings)
 
+    def fetch_lane_calibration(self) -> dict[str, float] | None:
+        """Fetch live ``calibration.lanes`` offsets from the ESP32 controller if present."""
+        settings = (
+            self._cached_settings
+            if self._authenticated and self._cached_settings is not None
+            else self.login()
+        )
+        return extract_lane_calibration(settings)
+
+    def save_lane_calibration(
+        self, lanes: dict[str, float], zero_lanewidth_correction: bool = True
+    ) -> dict[str, Any]:
+        """Persist lane calibration under ``calibration.lanes`` on the ESP32 controller."""
+        settings = self.login()
+        cal = dict(settings.get("calibration") or {})
+        cal["lanes"] = {
+            key: float(lanes[key])
+            for key in DEFAULT_LANE_CALIBRATION
+            if key in lanes
+        }
+        payload: dict[str, Any] = {"calibration": cal}
+        if zero_lanewidth_correction and isinstance(settings.get("defaultprint"), dict):
+            dp = dict(settings["defaultprint"])
+            dp["lanewidth_correction"] = 0.0
+            payload["defaultprint"] = dp
+
+        raw_body = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(
+            f"{self.base_url}/api/settings",
+            data=raw_body,
+            method="POST",
+            headers={
+                "Content-Type": "application/json",
+                "Content-Length": str(len(raw_body)),
+            },
+        )
+        try:
+            with self._opener.open(req, timeout=self.timeout) as resp:
+                raw = resp.read().decode("utf-8").strip()
+                result = json.loads(raw) if raw else {"status": resp.status}
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="replace").strip()
+            raise RuntimeError(
+                f"Saving settings to {self.base_url}/api/settings failed "
+                f"(HTTP {exc.code}): {detail}"
+            ) from exc
+
+        updated = dict(settings)
+        updated.update(payload)
+        self._cached_settings = updated
+        return result
+
     def upload_file(
         self, file_path: str | Path, remote_name: str | None = None
     ) -> dict[str, Any]:
@@ -204,43 +291,119 @@ def format_calibration_summary(facets: dict[str, dict[str, float]]) -> str:
     return ", ".join(parts)
 
 
+def format_lane_calibration_summary(lanes: dict[str, float]) -> str:
+    """Format lane/scale calibration parameters as a concise single-line summary."""
+    return (
+        f"scan_scale={lanes.get('scan_scale', 1.0):.4f}, "
+        f"step_scale={lanes.get('step_scale', 1.0):.4f}, "
+        f"seam={lanes.get('seam_offset_mm', 0.0) * 1000.0:+.1f}um, "
+        f"bidir_v={lanes.get('bidir_v_offset_mm', 0.0) * 1000.0:+.1f}um, "
+        f"tilt={lanes.get('tilt_deg', 90.0):.2f}deg"
+    )
+
+
 def resolve_cli_calibration(
     correction: bool | None = None,
     calibration: str | None = None,
     esp32: str | None = None,
     password: str | None = None,
     upload: bool = False,
-) -> tuple[bool | dict[str, dict[str, float]], Esp32WebClient | None]:
+    facet_correction: bool | None = None,
+    lane_correction: bool | None = None,
+) -> tuple[bool | dict[str, Any], Esp32WebClient | None]:
     """Validate CLI calibration/upload flags and fetch calibration offsets if needed."""
     if upload and not esp32:
         raise ValueError("--upload requires --esp32=<url>")
     if calibration is not None and correction is False:
         raise ValueError("Cannot combine --calibration with --correction=False")
 
+    use_facets = facet_correction is not False and correction is not False
+    use_lanes = lane_correction is not False and correction is not False
     client: Esp32WebClient | None = None
-    effective_correction: bool | dict[str, dict[str, float]]
+    effective_correction: bool | dict[str, Any]
+
+    def _combine(
+        facets: dict[str, dict[str, float]] | None, lanes: dict[str, float] | None
+    ) -> bool | dict[str, Any]:
+        f_out = facets if (use_facets and facets) else {}
+        l_out = lanes if (use_lanes and lanes) else None
+        if not use_facets and facets:
+            logger.info("Facet correction disabled via --facet-correction=False")
+        if not use_lanes and lanes is not None:
+            logger.info("Lane correction disabled via --lane-correction=False")
+        if l_out is not None:
+            return {"facets": f_out, "lanes": l_out}
+        if f_out:
+            return f_out if use_lanes else {"facets": f_out}
+        return False
+
+    if not use_facets and not use_lanes:
+        logger.info("Optical correction disabled")
+        return False, None
+
     if calibration is not None:
-        effective_correction = load_calibration_file(calibration)
-        logger.info(
-            "Loaded calibration from %s: %s",
-            calibration,
-            format_calibration_summary(effective_correction),
-        )
+        cal_path = Path(calibration)
+        if not cal_path.is_file():
+            raise FileNotFoundError(f"Calibration file not found: {cal_path}")
+        raw = json.loads(cal_path.read_text(encoding="utf-8"))
+        lanes = extract_lane_calibration(raw)
+        if lanes is not None:
+            try:
+                facets = extract_calibration_facets(raw)
+            except ValueError:
+                facets = {}
+            if facets and use_facets:
+                logger.info(
+                    "Loaded calibration from %s: %s",
+                    calibration,
+                    format_calibration_summary(facets),
+                )
+            if use_lanes:
+                logger.info(
+                    "Loaded lane calibration from %s: %s",
+                    calibration,
+                    format_lane_calibration_summary(lanes),
+                )
+            effective_correction = _combine(facets, lanes)
+        else:
+            facets = extract_calibration_facets(raw)
+            if use_facets:
+                logger.info(
+                    "Loaded calibration from %s: %s",
+                    calibration,
+                    format_calibration_summary(facets),
+                )
+            effective_correction = _combine(facets, None)
     elif esp32 is not None and correction is not False:
         client = Esp32WebClient(
             str(esp32), password=None if password is None else str(password)
         )
-        effective_correction = client.fetch_calibration()
-        logger.info(
-            "Obtained live calibration from %s: %s",
-            client.base_url,
-            format_calibration_summary(effective_correction),
-        )
-    else:
-        effective_correction = bool(correction)
-        if effective_correction:
+        facets = client.fetch_calibration() if use_facets else {}
+        if facets:
+            logger.info(
+                "Obtained live calibration from %s: %s",
+                client.base_url,
+                format_calibration_summary(facets),
+            )
+        lanes = client.fetch_lane_calibration()
+        if lanes is not None and use_lanes:
+            logger.info(
+                "Obtained live lane calibration from %s: %s",
+                client.base_url,
+                format_lane_calibration_summary(lanes),
+            )
+        effective_correction = _combine(facets, lanes)
+    elif correction or facet_correction is True or lane_correction is True:
+        if use_facets and use_lanes:
+            effective_correction = True
             logger.info("Using local default calibration")
         else:
-            logger.info("Optical correction disabled")
+            cfg = PlatformConfig(test=False)
+            facets = cfg.load_latest_calibration() if use_facets else {}
+            lanes = cfg.load_latest_lane_calibration() if use_lanes else {}
+            effective_correction = _combine(facets, lanes or None)
+    else:
+        effective_correction = False
+        logger.info("Optical correction disabled")
 
     return effective_correction, client

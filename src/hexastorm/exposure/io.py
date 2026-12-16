@@ -1,3 +1,4 @@
+import json
 import logging
 import struct
 import zlib
@@ -10,6 +11,97 @@ from hexastorm import ulabext
 from hexastorm.config import Spi
 
 logger = logging.getLogger(__name__)
+
+PAT_MAGIC = b"HXP2"
+
+
+def read_pat_header(
+    filepath: str | Path,
+) -> tuple[dict[str, Any] | None, bytes | None, int]:
+    """Read an optional ``HXP2`` envelope header from a ``.pat`` file.
+
+    Returns ``(metadata, preview_png, payload_offset)``. Legacy raw-zlib ``.pat``
+    files without the ``HXP2`` magic header return ``(None, None, 0)``.
+    """
+    path = Path(filepath)
+    with open(path, "rb") as f:
+        magic = f.read(4)
+        if magic != PAT_MAGIC:
+            return None, None, 0
+        sizes = f.read(8)
+        if len(sizes) < 8:
+            raise ValueError(f"Truncated HXP2 header in {path}")
+        meta_len, png_len = struct.unpack("<II", sizes)
+        meta_bytes = f.read(meta_len)
+        if len(meta_bytes) != meta_len:
+            raise ValueError(f"Truncated HXP2 metadata in {path}")
+        meta = json.loads(meta_bytes.decode("utf-8"))
+        png_bytes: bytes | None = None
+        if png_len > 0:
+            png_bytes = f.read(png_len)
+            if len(png_bytes) != png_len:
+                raise ValueError(f"Truncated HXP2 preview PNG in {path}")
+        return meta, png_bytes, 12 + meta_len + png_len
+
+
+def read_pat_metadata(filepath: str | Path) -> dict[str, Any] | None:
+    """Read only the JSON metadata block from an ``HXP2`` ``.pat`` file."""
+    path = Path(filepath)
+    with open(path, "rb") as f:
+        if f.read(4) != PAT_MAGIC:
+            return None
+        sizes = f.read(8)
+        if len(sizes) < 8:
+            raise ValueError(f"Truncated HXP2 header in {path}")
+        meta_len, _png_len = struct.unpack("<II", sizes)
+        meta_bytes = f.read(meta_len)
+        if len(meta_bytes) != meta_len:
+            raise ValueError(f"Truncated HXP2 metadata in {path}")
+        return json.loads(meta_bytes.decode("utf-8"))
+
+
+def read_pat_preview(filepath: str | Path) -> bytes | None:
+    """Read only the embedded PNG preview bytes from an ``HXP2`` ``.pat`` file."""
+    path = Path(filepath)
+    with open(path, "rb") as f:
+        if f.read(4) != PAT_MAGIC:
+            return None
+        sizes = f.read(8)
+        if len(sizes) < 8:
+            raise ValueError(f"Truncated HXP2 header in {path}")
+        meta_len, png_len = struct.unpack("<II", sizes)
+        if png_len <= 0:
+            return None
+        f.seek(12 + meta_len)
+        png_bytes = f.read(png_len)
+        if len(png_bytes) != png_len:
+            raise ValueError(f"Truncated HXP2 preview PNG in {path}")
+        return png_bytes
+
+
+def embed_pat_envelope(
+    filepath: str | Path,
+    metadata: dict[str, Any],
+    preview_png: bytes | None = None,
+) -> Path:
+    """Prepend or replace the ``HXP2`` metadata + PNG preview envelope on a ``.pat`` file."""
+    path = Path(filepath)
+    _, _, payload_offset = read_pat_header(path)
+    with open(path, "rb") as f:
+        if payload_offset > 0:
+            f.seek(payload_offset)
+        zlib_payload = f.read()
+
+    meta_bytes = json.dumps(metadata, separators=(",", ":")).encode("utf-8")
+    png_bytes = preview_png or b""
+    header = PAT_MAGIC + struct.pack("<II", len(meta_bytes), len(png_bytes))
+    with open(path, "wb") as f:
+        f.write(header)
+        f.write(meta_bytes)
+        if png_bytes:
+            f.write(png_bytes)
+        f.write(zlib_payload)
+    return path
 
 
 def _events_to_array_np(
@@ -257,7 +349,10 @@ def read_binary_events(
     if not path.exists():
         raise FileNotFoundError(f"Binary file not found: {path}")
 
+    _, _, payload_offset = read_pat_header(path)
     with open(path, "rb") as f:
+        if payload_offset > 0:
+            f.seek(payload_offset)
         data = zlib.decompress(f.read())
 
     lanewidth, facets_in_lane, lanes = struct.unpack("<fII", data[:12])

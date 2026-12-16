@@ -56,6 +56,7 @@ quote-style = "double"
 
 [project.scripts]
 cam = "tests.camera.test_optical:main"
+cal_lanes = "hexastorm.calibration.lane:main"
 pat_machine = "hexastorm.exposure.patterns.machine:main"
 pat_cam = "hexastorm.exposure.patterns.camera:main"
 exposure = "hexastorm.exposure.engine:main"

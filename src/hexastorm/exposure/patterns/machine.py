@@ -1,5 +1,7 @@
+import json
 import logging
 import os
+from pathlib import Path
 
 import fire
 import matplotlib
@@ -10,7 +12,7 @@ import matplotlib.pyplot as plt
 from matplotlib.lines import Line2D
 from matplotlib.patches import Rectangle
 
-from ...config import PlatformConfig
+from ...config import DEFAULT_LANE_CALIBRATION, PlatformConfig
 from .. import ExposureEngine, LaserheadMount
 from ..esp32_client import Esp32WebClient, resolve_cli_calibration
 
@@ -462,48 +464,154 @@ class LaserCalibrationGen:
         # 4. Save
         self.save_final(fig, "combined_grid_test.svg")
 
+    def generate_lane_calibration(
+        self,
+        num_lanes: int = 5,
+        rows: int = 4,
+        circle_diameter_mm: float = 0.8,
+        origin_diameter_mm: float = 1.4,
+        row_spacing_mm: float = 5.0,
+    ) -> Path:
+        """
+        Generate a machine-vision circle-grid pattern for automated lane calibration.
+
+        Places two circle columns per lane (at 25% and 75% of the active optical
+        lanewidth) across ``num_lanes`` lanes and ``rows`` rows, with an enlarged
+        origin fiducial at ``(lane=0, sub=0, row=0)`` for orientation disambiguation.
+        """
+        if num_lanes < 3 or rows < 2:
+            raise ValueError("num_lanes must be >= 3 and rows must be >= 2")
+
+        lanewidth = float(self.engine.params["lanewidth"])
+        width_mm = num_lanes * lanewidth
+        height_mm = (rows + 1) * row_spacing_mm
+
+        circles_svg = []
+        for lane in range(num_lanes):
+            for sub in (0, 1):
+                col = 2 * lane + sub
+                u_mm = (lane + (0.25 if sub == 0 else 0.75)) * lanewidth
+                for row in range(rows):
+                    v_mm = (row + 1) * row_spacing_mm
+                    diam_mm = (
+                        origin_diameter_mm
+                        if (col == 0 and row == 0)
+                        else circle_diameter_mm
+                    )
+                    radius_mm = max(0.05, self._get_compensated_width(diam_mm) / 2.0)
+                    cy_svg = height_mm - v_mm
+                    circles_svg.append(
+                        f'  <circle cx="{u_mm:.6f}" cy="{cy_svg:.6f}" '
+                        f'r="{radius_mm:.6f}" fill="#000000" />'
+                    )
+
+        svg_text = "\n".join(
+            [
+                f'<svg xmlns="http://www.w3.org/2000/svg" '
+                f'width="{width_mm:.6f}mm" height="{height_mm:.6f}mm" '
+                f'viewBox="0 0 {width_mm:.6f} {height_mm:.6f}">',
+                *circles_svg,
+                "</svg>",
+                "",
+            ]
+        )
+
+        svg_path = Path(self.script_directory) / "lane_calibration.svg"
+        svg_path.write_text(svg_text, encoding="utf-8")
+
+        spec = {
+            "num_lanes": int(num_lanes),
+            "rows": int(rows),
+            "lanewidth_mm": lanewidth,
+            "row_spacing_mm": float(row_spacing_mm),
+            "circle_diameter_mm": float(circle_diameter_mm),
+            "origin_diameter_mm": float(origin_diameter_mm),
+            "width_mm": width_mm,
+            "height_mm": height_mm,
+            "applied_lanes": {
+                key: float(self.engine.params[key])
+                for key in DEFAULT_LANE_CALIBRATION
+            },
+        }
+        spec_path = Path(self.script_directory) / "lane_calibration_spec.json"
+        spec_path.write_text(json.dumps(spec, indent=2), encoding="utf-8")
+
+        logger.info(
+            "Saved lane calibration SVG (%s, %dx%d grid, lanewidth=%.4fmm)",
+            svg_path.name,
+            2 * num_lanes,
+            rows,
+            lanewidth,
+        )
+        self.engine.generate("lane_calibration.svg", camera=self.camera)
+        if self.engine._last_output_path is None:
+            raise RuntimeError("No generated output file recorded for lane_calibration")
+        return self.engine._last_output_path
+
 
 def _cli(
     mode: str = "auto",
     correction: bool | None = None,
+    facet_correction: bool | None = None,
+    lane_correction: bool | None = None,
     calibration: str | None = None,
     esp32: str | None = None,
     password: str | None = None,
     upload: bool = False,
     exposures: int = 1,
     plot: bool = True,
+    pattern: str = "combined",
 ):
-    """CLI entry point to generate the combined machine calibration pattern."""
+    """CLI entry point to generate machine calibration patterns."""
     from ...log_setup import configure_logging
 
     configure_logging(logging.DEBUG)
+    norm_pattern = str(pattern).strip().lower()
+    if norm_pattern not in ("combined", "lanes", "lane_cal", "all"):
+        raise ValueError(
+            f"Unsupported pattern {pattern!r}; expected 'combined', 'lanes', or 'all'"
+        )
+
     effective_correction, client = resolve_cli_calibration(
         correction=correction,
         calibration=calibration,
         esp32=esp32,
         password=password,
         upload=upload,
+        facet_correction=facet_correction,
+        lane_correction=lane_correction,
     )
     generator = LaserCalibrationGen(
         correction=effective_correction, exposures=exposures, mode=mode
     )
 
-    # Generate all patterns
-    generator.generate_combined_test()
-    if plot:
-        pattern_data = generator.engine.readbin()
-        generator.engine.plot(pattern_data, filename="combined_test")
+    generated_paths: list[Path] = []
+    if norm_pattern in ("combined", "all"):
+        generator.generate_combined_test()
+        if generator.engine._last_output_path is not None:
+            generated_paths.append(generator.engine._last_output_path)
+        if plot:
+            pattern_data = generator.engine.readbin()
+            generator.engine.plot(pattern_data, filename="combined_test")
+
+    if norm_pattern in ("lanes", "lane_cal", "all"):
+        pat_path = generator.generate_lane_calibration()
+        generated_paths.append(pat_path)
+        if plot:
+            pattern_data = generator.engine.readbin()
+            generator.engine.plot(pattern_data, filename="lane_calibration")
+
     logger.debug("All patterns generated successfully.")
     if upload:
-        output_path = generator.engine._last_output_path
-        if output_path is None:
+        if not generated_paths:
             raise RuntimeError("No generated output file to upload")
         if client is None:
             client = Esp32WebClient(
                 str(esp32), password=None if password is None else str(password)
             )
-        resp = client.upload_file(output_path)
-        logger.info(f"Uploaded {output_path.name} to ESP32: {resp}")
+        for output_path in generated_paths:
+            resp = client.upload_file(output_path)
+            logger.info(f"Uploaded {output_path.name} to ESP32: {resp}")
 
 
 def main():

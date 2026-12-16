@@ -153,6 +153,15 @@ class Camera:
         return cfg
 
 
+DEFAULT_LANE_CALIBRATION = {
+    "scan_scale": 1.0,
+    "step_scale": 1.0,
+    "seam_offset_mm": 0.0,
+    "bidir_v_offset_mm": 0.0,
+    "tilt_deg": 90.0,
+}
+
+
 # Pure-NumPy optical displacement kernel
 def displacement_at_frac(frac, params):
     """Calculate transversal beam displacement [mm] at facet rotation fraction ``frac``."""
@@ -163,9 +172,11 @@ def displacement_at_frac(frac, params):
     sin_angle_sq = sin_angle**2
     n_sq = params["n"] ** 2
     thickness = params["inradius"] * 2
+    scan_scale = float(params.get("scan_scale", 1.0))
 
     return (
-        thickness
+        scan_scale
+        * thickness
         * sin_angle
         * (1 - ((1 - sin_angle_sq) / (n_sq - sin_angle_sq)) ** 0.5)
     )
@@ -262,6 +273,28 @@ class PlatformConfig:
         logger.info(f"Applied calibration from: {latest.get('timestamp')}")
         return latest["facets"]
 
+    def load_latest_lane_calibration(self):
+        """Fetch the latest lane/scale calibration dictionary from disk if present."""
+        if MICROPYTHON:
+            logger.error("Lane calibration not supported in MicroPython.")
+            return {}
+
+        lane_path = self.paths["calibration"] / "lane_calibration.json"
+        if not lane_path.is_file():
+            return {}
+        with open(lane_path) as f:
+            raw = json.load(f)
+        if isinstance(raw, list):
+            raw = raw[-1] if raw else {}
+        if not isinstance(raw, dict):
+            return {}
+        lane_src = raw.get("lanes", raw) if isinstance(raw.get("lanes", raw), dict) else {}
+        return {
+            key: float(lane_src[key])
+            for key in DEFAULT_LANE_CALIBRATION
+            if key in lane_src
+        }
+
     def get_visible_pixels(self):
         """Retrieves pixels visible on camera"""
         if MICROPYTHON:
@@ -344,21 +377,51 @@ class PlatformConfig:
         """
         if correction is True:
             correction_data = self.load_latest_calibration()
+            lane_data = self.load_latest_lane_calibration()
         elif isinstance(correction, dict):
-            correction_data = correction
+            if "facets" in correction or "lanes" in correction:
+                correction_data = correction.get("facets") or {}
+                lane_data = correction.get("lanes") or {}
+            else:
+                correction_data = correction
+                lane_data = {}
             logger.info("Applied custom calibration dictionary.")
         else:
             correction_data = {}  # Handles False, None, etc.
+            lane_data = {}
+
+        scan_scale = float(lane_data.get("scan_scale", DEFAULT_LANE_CALIBRATION["scan_scale"]))
+        step_scale = float(lane_data.get("step_scale", DEFAULT_LANE_CALIBRATION["step_scale"]))
+        seam_offset_mm = float(
+            lane_data.get("seam_offset_mm", DEFAULT_LANE_CALIBRATION["seam_offset_mm"])
+        )
+        bidir_v_offset_mm = float(
+            lane_data.get(
+                "bidir_v_offset_mm", DEFAULT_LANE_CALIBRATION["bidir_v_offset_mm"]
+            )
+        )
+        tilt_deg = float(lane_data.get("tilt_deg", DEFAULT_LANE_CALIBRATION["tilt_deg"]))
+
         laz_tim = self.laser_timing
         mtr_cfg = self.motor_cfg
 
         # need steps per line to calculate stage speed
         params = {"stepsperline": 1 / exposures}  # 0.25 is four exposures per line
+        base_stagespeed = (
+            (params["stepsperline"] / mtr_cfg["steps_mm"][mtr_cfg["orth2lsrline"]])
+            * (laz_tim["rpm"] / 60)
+            * laz_tim["facets"]
+        )
 
         params.update(
             {
                 # angle [radians]
-                "tiltangle": radians(90),  # Static polygonal tilt angle
+                "tiltangle": radians(tilt_deg),  # Static polygonal tilt angle
+                "tilt_deg": tilt_deg,
+                "scan_scale": scan_scale,
+                "step_scale": step_scale,
+                "seam_offset_mm": seam_offset_mm,
+                "bidir_v_offset_mm": bidir_v_offset_mm,
                 # r: Inradius of the polygon [mm] (T = 2r)
                 "inradius": 15.0,
                 # Refractive index of the prism material (e.g. Quartz
@@ -384,14 +447,7 @@ class PlatformConfig:
                 "samplegridsize": float(samplegridsize),
                 "facetsinlane": 0.0,
                 # Stage Speed [mm/s]: Derived from RPM and Facets to ensure correct aspect ratio
-                "stagespeed": (
-                    (
-                        params["stepsperline"]
-                        / mtr_cfg["steps_mm"][mtr_cfg["orth2lsrline"]]
-                    )
-                    * (laz_tim["rpm"] / 60)
-                    * laz_tim["facets"]
-                ),
+                "stagespeed": base_stagespeed * step_scale,
                 "downsamplefactor": 1.0,
                 # resist
                 "positiveresist": 0.0,
@@ -424,9 +480,12 @@ class PlatformConfig:
                 params[f"f{i}_scan"] = 0.0
                 params[f"f{i}_orth"] = 0.0
 
+        has_lane_cal = any(
+            abs(params[k] - v) > 1e-9 for k, v in DEFAULT_LANE_CALIBRATION.items()
+        )
         # Store metadata so writers (e.g. write_binary_file) can encode it in the filename
         params["exposures"] = int(exposures)
-        params["optical_correction"] = correction_data != {}
+        params["optical_correction"] = (correction_data != {}) or has_lane_cal
         return params
 
     @property

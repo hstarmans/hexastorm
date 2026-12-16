@@ -311,3 +311,75 @@ def test_resolve_cli_calibration_logs_info(tmp_path, caplog):
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_hxp2_envelope_and_separate_facet_lane_flags(tmp_path):
+    """Verify HXP2 metadata + PNG thumbnail embedding and independent facet/lane CLI flags."""
+    from hexastorm.exposure import io as exp_io
+
+    cal_file = tmp_path / "full_cal.json"
+    cal_file.write_text(
+        json.dumps(
+            {
+                "calibration": {
+                    "facets": {
+                        "0": {"scan": 0.015, "orth": -0.010},
+                        "1": {"scan": -0.005, "orth": 0.020},
+                        "2": {"scan": 0.0, "orth": 0.0},
+                        "3": {"scan": -0.010, "orth": -0.010},
+                    },
+                    "lanes": {
+                        "scan_scale": 0.967,
+                        "step_scale": 1.004,
+                        "seam_offset_mm": -0.035,
+                        "bidir_v_offset_mm": 0.025,
+                        "tilt_deg": 90.2,
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # 1. Disable lane correction while keeping facet correction active
+    eff, _ = resolve_cli_calibration(calibration=str(cal_file), lane_correction=False)
+    assert isinstance(eff, dict)
+    assert "lanes" not in eff
+    assert eff["facets"]["0"]["scan"] == pytest.approx(0.015)
+
+    svg_path = tmp_path / "demo_hxp2.svg"
+    svg_path.write_text(_SAMPLE_SVG, encoding="utf-8")
+    out_pat = tmp_path / "demo_out.pat"
+    eng = ExposureEngine(correction=eff, exposures=2, mode="vector")
+    eng.generate(svg_path, output_path=out_pat)
+
+    tagged_pat = eng._last_output_path
+    assert tagged_pat is not None and tagged_pat.is_file()
+    raw = tagged_pat.read_bytes()
+    assert raw[:4] == b"HXP2"
+
+    meta = exp_io.read_pat_metadata(tagged_pat)
+    assert meta is not None
+    assert meta["exposures"] == 2
+    assert meta["facet_correction"] is True
+    assert meta["lane_correction"] is False
+    assert meta["facets"]["0"]["scan"] == pytest.approx(0.015)
+    assert meta["lanes_cal"]["scan_scale"] == pytest.approx(1.0)
+
+    png_bytes = exp_io.read_pat_preview(tagged_pat)
+    assert png_bytes is not None
+    assert png_bytes[:8] == b"\x89PNG\r\n\x1a\n"
+
+    # Event reader still decodes SPI scanlines seamlessly
+    decoded = eng.readbin(tagged_pat)
+    assert decoded["metadata"]["lanes"] >= 1
+    assert decoded["data"].size > 0
+
+    # 2. Disable facet correction while keeping lane correction active
+    eff_lanes, _ = resolve_cli_calibration(
+        calibration=str(cal_file), facet_correction=False
+    )
+    assert isinstance(eff_lanes, dict)
+    assert eff_lanes["facets"] == {}
+    assert eff_lanes["lanes"]["scan_scale"] == pytest.approx(0.967)
+

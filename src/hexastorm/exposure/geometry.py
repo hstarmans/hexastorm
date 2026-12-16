@@ -167,6 +167,7 @@ def _plan_grid_geometry(
     v_bwd_mm = (
         v_base_bwd_mm[facet_map]
         + ((planned_facets - f_lane_indices) * y_shift_per_facet * grid_size)[:, None]
+        + float(params.get("bidir_v_offset_mm", 0.0))
     )
 
     params["lanewidth"] = lanewidth
