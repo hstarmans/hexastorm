@@ -10,7 +10,7 @@ as well as platform-level configuration settings used for FPGA synthesis and fir
 import logging
 import sys
 from collections import OrderedDict
-from math import ceil, pi, radians
+from math import ceil, pi, radians, sin
 
 try:
     from typing import TYPE_CHECKING
@@ -457,7 +457,7 @@ class PlatformConfig:
         lanewidth = abs(
             displacement_at_frac(laz_tim["end_frac"], params)
             - displacement_at_frac(laz_tim["start_frac"], params)
-        )
+        ) * abs(sin(params["tiltangle"]))
         params["lanewidth"] = lanewidth
 
         # Derive software raster sample count from physical samplegridsize (10 um -> 560 samples)
@@ -480,12 +480,15 @@ class PlatformConfig:
                 params[f"f{i}_scan"] = 0.0
                 params[f"f{i}_orth"] = 0.0
 
+        has_facet_cal = correction_data != {}
         has_lane_cal = any(
             abs(params[k] - v) > 1e-9 for k, v in DEFAULT_LANE_CALIBRATION.items()
         )
         # Store metadata so writers (e.g. write_binary_file) can encode it in the filename
         params["exposures"] = int(exposures)
-        params["optical_correction"] = (correction_data != {}) or has_lane_cal
+        params["facet_correction"] = has_facet_cal
+        params["lane_correction"] = has_lane_cal
+        params["optical_correction"] = has_facet_cal or has_lane_cal
         return params
 
     @property

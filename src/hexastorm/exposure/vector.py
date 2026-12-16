@@ -1151,24 +1151,26 @@ class VectorExposure:
         seam_offset_mm = float(params.get("seam_offset_mm", 0.0))
         bidir_v_offset_mm = float(params.get("bidir_v_offset_mm", 0.0))
         header_lanewidth = lanewidth + seam_offset_mm
-        facets = int(params["facets"])
-        stagespeed = float(params["stagespeed"])
-        rot_freq = float(params["rotationfrequency"])
-        stepsperline = float(params["stepsperline"])
-        positiveresist = bool(params["positiveresist"])
-
-        lanes = math.ceil(u_size_mm / lanewidth)
-        facets_inlane = math.ceil(rot_freq * facets * (v_size_mm / stagespeed))
-        params["lanewidth"] = float(header_lanewidth)
-        params["lanes"] = float(lanes)
-        params["facetsinlane"] = float(facets_inlane)
-
-        # Build edge structures once
+        # Build edge structures once so trailing empty lanes can be skipped
         shape_edges = []
         for s in transformed_shapes:
             ed = _build_shape_edges(s)
             if ed is not None:
                 shape_edges.append(ed)
+
+        facets = int(params["facets"])
+        positiveresist = bool(params["positiveresist"])
+        slope_den = curve.raw_u_first - curve.raw_u_last
+        lanes = max(1, math.ceil((u_size_mm / lanewidth) - 1e-6))
+
+        stagespeed = float(params["stagespeed"])
+        rot_freq = float(params["rotationfrequency"])
+        stepsperline = float(params["stepsperline"])
+
+        facets_inlane = math.ceil(rot_freq * facets * (v_size_mm / stagespeed))
+        params["lanewidth"] = float(header_lanewidth)
+        params["lanes"] = float(lanes)
+        params["facetsinlane"] = float(facets_inlane)
 
         # Constants for scanline v_start / v_end trajectory
         facet_period_s = 1.0 / (rot_freq * facets)
@@ -1177,7 +1179,6 @@ class VectorExposure:
         v_prism_end = -curve.cos_tilt * curve.disp_first
         v_stage_start = (curve.end_frac * facet_period_s) * stagespeed
         v_stage_end = (curve.start_frac * facet_period_s) * stagespeed
-        slope_den = curve.raw_u_first - curve.raw_u_last
 
         out_path = Path(filepath)
         self._last_output_path = out_path

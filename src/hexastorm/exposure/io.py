@@ -161,7 +161,19 @@ def tagged_bin_path(path: str | Path, params: Any) -> Path:
     """Append exposure count and optical-correction tag to output filename stem."""
     out = Path(path)
     n_exp = int(params["exposures"])
-    cor_tag = "cor" if params["optical_correction"] else "nocor"
+    if "facet_correction" in params or "lane_correction" in params:
+        has_facet = bool(params.get("facet_correction", False))
+        has_lane = bool(params.get("lane_correction", False))
+        if has_facet and has_lane:
+            cor_tag = "cor"
+        elif has_facet:
+            cor_tag = "fcor"
+        elif has_lane:
+            cor_tag = "lcor"
+        else:
+            cor_tag = "nocor"
+    else:
+        cor_tag = "cor" if params["optical_correction"] else "nocor"
     return out.with_name(f"{out.stem}_e{n_exp}_{cor_tag}{out.suffix}")
 
 

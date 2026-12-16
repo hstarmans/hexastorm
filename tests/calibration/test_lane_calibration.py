@@ -235,11 +235,11 @@ def test_generate_lane_calibration_pattern_and_cli(tmp_path, monkeypatch):
         machine._cli(exposures=1, esp32=url, upload=True, plot=False, pattern="lanes")
         svg_path = out_dirs["svgs"] / "lane_calibration.svg"
         spec_path = out_dirs["svgs"] / "lane_calibration_spec.json"
-        pat_path = out_dirs["patterns"] / "lane_calibration_e1_cor.pat"
+        pat_path = out_dirs["patterns"] / "lane_calibration_e1_fcor.pat"
         assert svg_path.is_file()
         assert spec_path.is_file()
         assert pat_path.is_file()
-        assert store["uploads"]["lane_calibration_e1_cor.pat"] == pat_path.read_bytes()
+        assert store["uploads"]["lane_calibration_e1_fcor.pat"] == pat_path.read_bytes()
 
         root = ET.fromstring(svg_path.read_text(encoding="utf-8"))
         circles = list(root)
@@ -249,6 +249,23 @@ def test_generate_lane_calibration_pattern_and_cli(tmp_path, monkeypatch):
     finally:
         server.shutdown()
         server.server_close()
+
+    # Non-orthogonal tilt_deg=90.67 must still generate 5 lanes (no empty 6th lane)
+    pat_gen = machine.LaserCalibrationGen(
+        correction={
+            "facets": {},
+            "lanes": {
+                "scan_scale": 0.9782,
+                "step_scale": 1.0054,
+                "seam_offset_mm": -0.0123,
+                "bidir_v_offset_mm": 0.0293,
+                "tilt_deg": 90.6699,
+            },
+        },
+        exposures=1,
+    )
+    pat_gen.generate_lane_calibration()
+    assert pat_gen.engine.readbin_events()["metadata"]["lanes"] == 5
 
 
 @pytest.mark.parametrize("scanner_rot_deg", [97.0, 185.0])

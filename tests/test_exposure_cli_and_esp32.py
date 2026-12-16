@@ -169,7 +169,7 @@ def test_exposure_engine_positiveresist_and_cli_esp32_workflow(tmp_path):
     pos_engine.generate(svg_path, output_path=pos_out)
     assert neg_engine.readbin()["data"].sum() < pos_engine.readbin()["data"].sum()
 
-    # Local JSON --calibration produces *_cor.pat
+    # Local JSON --calibration with facets only produces *_fcor.pat
     cal_json = tmp_path / "cal.json"
     cal_json.write_text(
         json.dumps(
@@ -192,9 +192,9 @@ def test_exposure_engine_positiveresist_and_cli_esp32_workflow(tmp_path):
         calibration=str(cal_json),
         plot=False,
     )
-    assert (tmp_path / "from_json_e1_cor.pat").is_file()
+    assert (tmp_path / "from_json_e1_fcor.pat").is_file()
 
-    # --esp32 + --upload fetches facets from mock controller, slices *_cor.pat, and uploads it
+    # --esp32 + --upload fetches facets from mock controller, slices *_fcor.pat, and uploads it
     server, store = _start_mock_esp32(password="hex")
     url = f"http://127.0.0.1:{server.server_address[1]}"
     try:
@@ -209,9 +209,9 @@ def test_exposure_engine_positiveresist_and_cli_esp32_workflow(tmp_path):
             rotation=90.0,
             plot=False,
         )
-        local_cor = tmp_path / "pcb_job_e1_cor.pat"
+        local_cor = tmp_path / "pcb_job_e1_fcor.pat"
         assert local_cor.is_file()
-        assert store["uploads"]["pcb_job_e1_cor.pat"] == local_cor.read_bytes()
+        assert store["uploads"]["pcb_job_e1_fcor.pat"] == local_cor.read_bytes()
 
         # --esp32 + --correction=False + --upload produces *_nocor.pat without fetching facets
         nocor_target = tmp_path / "pcb_nocor.pat"
@@ -248,9 +248,9 @@ def test_pat_machine_cli_esp32_upload(tmp_path, monkeypatch):
     url = f"http://127.0.0.1:{server.server_address[1]}"
     try:
         machine._cli(exposures=1, esp32=url, upload=True, plot=False)
-        local_cor = out_dirs["patterns"] / "combined_grid_test_e1_cor.pat"
+        local_cor = out_dirs["patterns"] / "combined_grid_test_e1_fcor.pat"
         assert local_cor.is_file()
-        assert store["uploads"]["combined_grid_test_e1_cor.pat"] == local_cor.read_bytes()
+        assert store["uploads"]["combined_grid_test_e1_fcor.pat"] == local_cor.read_bytes()
 
         machine._cli(
             exposures=1, esp32=url, correction=False, upload=True, plot=False
@@ -341,7 +341,7 @@ def test_hxp2_envelope_and_separate_facet_lane_flags(tmp_path):
         encoding="utf-8",
     )
 
-    # 1. Disable lane correction while keeping facet correction active
+    # 1. Disable lane correction while keeping facet correction active -> *_fcor.pat
     eff, _ = resolve_cli_calibration(calibration=str(cal_file), lane_correction=False)
     assert isinstance(eff, dict)
     assert "lanes" not in eff
@@ -355,6 +355,7 @@ def test_hxp2_envelope_and_separate_facet_lane_flags(tmp_path):
 
     tagged_pat = eng._last_output_path
     assert tagged_pat is not None and tagged_pat.is_file()
+    assert tagged_pat.name == "demo_out_e2_fcor.pat"
     raw = tagged_pat.read_bytes()
     assert raw[:4] == b"HXP2"
 
@@ -375,11 +376,28 @@ def test_hxp2_envelope_and_separate_facet_lane_flags(tmp_path):
     assert decoded["metadata"]["lanes"] >= 1
     assert decoded["data"].size > 0
 
-    # 2. Disable facet correction while keeping lane correction active
+    # 2. Disable facet correction while keeping lane correction active -> *_lcor.pat
     eff_lanes, _ = resolve_cli_calibration(
         calibration=str(cal_file), facet_correction=False
     )
     assert isinstance(eff_lanes, dict)
     assert eff_lanes["facets"] == {}
     assert eff_lanes["lanes"]["scan_scale"] == pytest.approx(0.967)
+    eng_lanes = ExposureEngine(correction=eff_lanes, exposures=2, mode="vector")
+    eng_lanes.generate(svg_path, output_path=out_pat)
+    assert eng_lanes._last_output_path is not None
+    assert eng_lanes._last_output_path.name == "demo_out_e2_lcor.pat"
+
+    # 3. Both facet and lane correction active -> *_cor.pat
+    eff_both, _ = resolve_cli_calibration(calibration=str(cal_file))
+    eng_both = ExposureEngine(correction=eff_both, exposures=4, mode="vector")
+    eng_both.generate(svg_path, output_path=out_pat)
+    assert eng_both._last_output_path is not None
+    assert eng_both._last_output_path.name == "demo_out_e4_cor.pat"
+
+    # 4. Neither active -> *_nocor.pat
+    eng_none = ExposureEngine(correction=False, exposures=1, mode="vector")
+    eng_none.generate(svg_path, output_path=out_pat)
+    assert eng_none._last_output_path is not None
+    assert eng_none._last_output_path.name == "demo_out_e1_nocor.pat"
 
